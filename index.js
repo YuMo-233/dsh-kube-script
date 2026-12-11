@@ -1,10 +1,14 @@
 /**
- * dsh-kubejs — DSH 插件修改者主插件（server 平面）
+ * dsh-kube-script — DSH 插件修改者主插件（server 平面）
  *
  * 职责：
- * 1. 创建 host（脚本加载器 + 故障隔离 + 四原语 host 端）
+ * 1. 创建 host（脚本加载器 + 故障隔离 + 原语 host 端）
  * 2. 注册管理面板 HTTP API（面板数据读写走同源路由）
- * 3. 启动时扫描 DSH_HOME/dsh-kubejs/ 并加载 server 脚本
+ * 3. 启动时扫描 DSH_HOME/dsh-kube-script/ 并加载 server 脚本
+ *
+ * 命名血缘：灵感来自 Minecraft 的 KubeJS（用独立脚本定制别人的模组、不改模组源码），
+ * 但与本插件无关——这里定制的是 DSH 插件。插件只提供「脚本包」这一层，
+ * 不提供任何工具、不提供 agent 预设；AI 需要知道怎么用它时，看同名技能。
  */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -12,11 +16,9 @@ import { createHost } from './host.js';
 import { createPluginResolver } from './lib/resolve.js';
 import { scriptsRoot, dshHome } from './lib/shared.js';
 import { readLedger } from './lib/patch-ledger.js';
-import { buildPresetPlugins } from './lib/preset.js';
 
-const PLUGIN_NAME = 'dsh-kubejs';
-const PANEL_ROUTE = '/dsh-kubejs/panel';
-const PRESET_ID = 'dsh-kubejs';
+const PLUGIN_NAME = 'dsh-kube-script';
+const PANEL_ROUTE = '/dsh-kube-script/panel';
 
 /** 读 JSON body（webServer.register handler 用）。 */
 function readJsonBody(req) {
@@ -76,79 +78,14 @@ export function apply(ctx, config) {
 			try {
 				const service = ctx.get('notify');
 				if (service?.send) {
-					service.send({ title: 'dsh-kubejs', message, level });
+					service.send({ title: PLUGIN_NAME, message, level });
 					return;
 				}
 			} catch { /* 忽略 */ }
-			logger.info?.(`[dsh-kubejs] ${message}`);
+			logger.info?.(`[${PLUGIN_NAME}] ${message}`);
 		}
 	};
 	const host = createHost({ ctx, logger, profileName, patchPath, notify });
-
-	// ---- 服务提供：kubejsHost（行插件 tools-row.mjs 从这里取 host 组装工具）----
-	ctx.provide('kubejsHost', { host, profileName, patchPath, resolvePlugin });
-
-	// ---- 「dsh-kubejs 模式」agent preset 声明 ----
-	// 照 liangshen 模式：运行时 ctx.agentPresets.register 声明，不改 DSH 本体。
-	// 关键点：
-	//  - agentPresets 可能晚于本插件激活（issue #1721），用 ctx.inject 迟到恢复；
-	//  - register 返回 dispose，插件卸载/重声明时先调它；
-	//  - generation guard 防乱序（旧声明迟到的 dispose 不能拆掉新声明）。
-	const declarePreset = async (registry) => {
-		const definition = {
-			id: PRESET_ID,
-			name: 'dsh-kubejs 模式',
-			description: '修改其他插件/写脚本的专用模式：kubejs 四工具 + dsh-kubejs 脚本纪律，禁止直接改插件文件。',
-			order: 30,
-			plugins: buildPresetPlugins()
-		};
-		const dispose = await registry.register(definition);
-		logger.info?.(`[dsh-kubejs] agent preset「${definition.name}」已声明`);
-		return dispose;
-	};
-
-	let currentDispose = null;
-	let generation = 0;
-	let closed = false;
-	let queue = Promise.resolve(); // 串行化 rearm，防并发 register 撞 Duplicate agent preset
-	const registryMissing = () => {
-		try { return !ctx.get?.('agentPresets'); } catch { return true; }
-	};
-
-	const rearm = () => {
-		if (closed) return;
-		queue = queue.then(async () => {
-			if (closed) return;
-			const registry = (() => { try { return ctx.get('agentPresets'); } catch { return undefined; } })();
-			if (!registry) return;
-			const myGen = ++generation;
-			try {
-				// 先摘旧声明（若已被别处 dispose 也无妨），再注册新声明
-				if (currentDispose) { try { await currentDispose(); } catch { /* 尽力 */ } currentDispose = null; }
-				currentDispose = await declarePreset(registry);
-			} catch (error) {
-				if (myGen === generation) {
-					logger.error?.('[dsh-kubejs] agent preset 声明失败（模式不可用，不影响 DSH 其他功能）:', error?.stack ?? error);
-				}
-			}
-		});
-		return queue;
-	};
-
-	ctx.on?.('loader/volatile-update', () => { Promise.resolve().then(rearm); });
-	ctx.inject(['agentPresets'], () => {
-		if (registryMissing() || !currentDispose) Promise.resolve().then(rearm);
-	});
-	Promise.resolve().then(rearm);
-
-	ctx.effect(() => {
-		return async () => {
-			closed = true;
-			generation += 1;
-			await queue.catch(() => {}); // 等在途 rearm 落定，避免迟到声明重建已卸载的 preset
-			if (currentDispose) { try { await currentDispose(); } catch { /* 尽力 */ } currentDispose = null; }
-		};
-	});
 
 	// ---- 管理面板 HTTP API ----
 	ctx.inject(['webServer'], (child) => {
@@ -171,7 +108,6 @@ export function apply(ctx, config) {
 					}
 					if (req.method === 'POST') {
 						const body = await readJsonBody(req);
-						// action: reload | setDebug
 						if (body.action === 'reload') {
 							host.unloadAll();
 							const summary = await host.loadAll({ profile: profileName, resolvePlugin });
@@ -191,7 +127,7 @@ export function apply(ctx, config) {
 							writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 							host.unloadAll();
 							const summary = await host.loadAll({ profile: profileName, resolvePlugin });
-							logger.info?.(`[dsh-kubejs] 脚本包 ${pkg.name} 已${manifest.disabled ? '禁用' : '启用'}`);
+							logger.info?.(`[${PLUGIN_NAME}] 脚本包 ${pkg.name} 已${manifest.disabled ? '禁用' : '启用'}`);
 							sendJson(res, 200, { ok: true, disabled: manifest.disabled, summary, state: host.state });
 							return;
 						}
@@ -208,7 +144,7 @@ export function apply(ctx, config) {
 					sendJson(res, 500, { ok: false, error: String(error?.stack ?? error) });
 				}
 			}
-		}), 'dsh-kubejs: panel data API');
+		}), `${PLUGIN_NAME}: panel data API`);
 	});
 
 	// ---- 启动加载（异步执行，绝不阻塞/拖垮 DSH 启动） ----
@@ -218,12 +154,12 @@ export function apply(ctx, config) {
 			mkdirSync(join(scriptsRoot(), 'server_scripts'), { recursive: true });
 			mkdirSync(join(scriptsRoot(), 'client_scripts'), { recursive: true });
 			const summary = await host.loadAll({ profile: profileName, resolvePlugin });
-			logger.info?.(`[dsh-kubejs] server 脚本加载完成: ${summary.loaded} loaded, ${summary.mismatch.length} mismatch, ${summary.disabled.length} disabled, ${summary.invalid.length} invalid, ${summary.failed.length} failed`);
+			logger.info?.(`[${PLUGIN_NAME}] server 脚本加载完成: ${summary.loaded} loaded, ${summary.mismatch.length} mismatch, ${summary.disabled.length} disabled, ${summary.invalid.length} invalid, ${summary.failed.length} failed`);
 			for (const pkg of summary.packages) {
-				logger.info?.(`[dsh-kubejs]  ├ ${pkg.name} [${pkg.status}] target=${pkg.target}${pkg.targetVersion ? `@${pkg.targetVersion}` : ''} ${pkg.reasons.length ? `· ${pkg.reasons.join('; ')}` : ''}`);
+				logger.info?.(`[${PLUGIN_NAME}]  ├ ${pkg.name} [${pkg.status}] target=${pkg.target}${pkg.targetVersion ? `@${pkg.targetVersion}` : ''} ${pkg.reasons.length ? `· ${pkg.reasons.join('; ')}` : ''}`);
 			}
 		} catch (error) {
-			logger.error?.('[dsh-kubejs] 启动加载失败（不影响 DSH 运行）:', error?.stack ?? error);
+			logger.error?.(`[${PLUGIN_NAME}] 启动加载失败（不影响 DSH 运行）:`, error?.stack ?? error);
 		}
 	};
 	Promise.resolve().then(start);

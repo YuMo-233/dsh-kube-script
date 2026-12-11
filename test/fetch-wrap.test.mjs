@@ -1,6 +1,6 @@
 /**
  * fetch 拦截内核 + 空闲看门狗离线测试。
- * 不依赖 DSH 运行时，也不碰真实 ~/.dsh/dsh-kubejs（自带 fixture 根目录）。
+ * 不依赖 DSH 运行时，也不碰真实 ~/.dsh/dsh-kube-script（自带 fixture 根目录）。
  * 覆盖：
  *   1. matcher 纯函数（声明式 urlIncludes/method/headers、函数式、'*'）
  *   2. createIdleSignal：首字节超时触发、pulse 重新上弦延长、upstream abort 联动、abort 转发
@@ -120,8 +120,8 @@ process.on('exit', () => {
 
 // ---- 3 & 4. host.fetch 拦截（fixture 脚本 + stub ctx + 替换 globalThis.fetch） ----
 {
-	tmpRoot = mkdtempSync(join(tmpdir(), 'dsh-kubejs-fetch-test-'));
-	const root = join(tmpRoot, 'dsh-kubejs');
+	tmpRoot = mkdtempSync(join(tmpdir(), 'dsh-kube-script-fetch-test-'));
+	const root = join(tmpRoot, 'dsh-kube-script');
 	mkdirSync(join(root, 'server_scripts', 'one'), { recursive: true });
 	writeFileSync(join(root, 'server_scripts', 'one', 'manifest.json'), JSON.stringify({ target: 'demo' }));
 	// 外层脚本：改 init.signal 标记 + 代发；内层脚本再改一次

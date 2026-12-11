@@ -1,21 +1,22 @@
 {
-  "name": "dsh-kubejs",
-  "version": "0.1.0",
+  "name": "dsh-kube-script",
+  "version": "0.2.0",
   "type": "module",
-  "description": "dsh-kubejs —— DSH 插件修改者：以独立脚本包定制其他插件，不改任何插件源码（KubeJS 模式）",
+  "description": "dsh-kube-script —— DSH 插件修改者：用独立脚本包定制其他插件，不改任何插件源码",
   "license": "MIT",
   "keywords": [
     "dsh",
     "dsh-plugin",
-    "kubejs",
-    "plugin-modifier"
+    "script-pack",
+    "plugin-modifier",
+    "hot-patch"
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/YuMo-233/dsh-kubejs.git"
+    "url": "git+https://github.com/YuMo-233/dsh-kube-script.git"
   },
   "bugs": {
-    "url": "https://github.com/YuMo-233/dsh-kubejs/issues"
+    "url": "https://github.com/YuMo-233/dsh-kube-script/issues"
   },
   "exports": {
     ".": "./index.js",
@@ -27,6 +28,7 @@
     "host.js",
     "client.js",
     "lib",
+    "skill",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
@@ -41,7 +43,7 @@
     "test": "node --test"
   },
   "author": "YuMo (https://github.com/YuMo-233)",
-  "homepage": "https://github.com/YuMo-233/dsh-kubejs#readme",
+  "homepage": "https://github.com/YuMo-233/dsh-kube-script#readme",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

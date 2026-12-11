@@ -1,5 +1,5 @@
 /**
- * dsh-kubejs host（server 平面）：脚本包扫描、加载执行、故障隔离、原语 host 端实现。
+ * dsh-kube-script host（server 平面）：脚本包扫描、加载执行、故障隔离、原语 host 端实现。
  */
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,23 +9,26 @@ import { createScriptApi } from './lib/api.js';
 import { writeScriptOverrides, removeScriptEntries } from './lib/patch-ledger.js';
 import { normalizeRequest, matchRequest } from './lib/fetch-match.js';
 import { createIdleSignal, wrapResponseBody } from './lib/idle-signal.js';
+import { findCommonJsTokens } from './lib/shared.js';
 
 /** 注入给 fetch handler 的内置 helper（脚本无需 import 插件内路径即可获得看门狗能力）。 */
 const FETCH_HELPERS = Object.freeze({ createIdleSignal, wrapResponseBody });
 
 /**
- * 创建 dsh-kubejs host。
+ * 创建 dsh-kube-script host。
  * @param {object} deps
  * @param {object} deps.ctx         cordis 上下文（插件 apply 收到的 ctx）
  * @param {object} deps.logger      宿主日志对象（info/warn/error/debug）
  * @param {string} deps.profileName 当前激活 profile 名
  * @param {string} deps.patchPath   当前激活 profile 的 cordis.patch.yml 绝对路径
  * @param {object} [deps.notify]    通知渠道 { send(name, message, level) }
- * @param {string} [deps.root]      脚本根目录覆写（默认 DSH_HOME/dsh-kubejs；测试注入用）
+ * @param {string} [deps.root]      脚本根目录覆写（默认 DSH_HOME/dsh-kube-script；测试注入用）
  */
 export function createHost({ ctx, logger, profileName, patchPath, notify, root }) {
 	const hooks = new Map();          // scriptName -> [{event, handler}]
-	const wrapped = new Map();        // scriptName -> [{serviceName, wrapper, applied}]
+	// 服务补丁：serviceName -> { live, entries: [{script, cleanup, dispose}] }
+	// 记住活实例是为了「服务被重新提供（实例换了）」时能识别并重打，而不是对着死对象改。
+	const servicePatches = new Map();
 	const failed = new Set();         // 已触发故障隔离的脚本
 	const loadedScripts = new Map();  // scriptName -> {pkg, api}
 	const bridges = new Map();        // event -> 宿主 cordis 注销函数（undefined = 离线/桩环境）
@@ -53,7 +56,7 @@ export function createHost({ ctx, logger, profileName, patchPath, notify, root }
 			debugEnabled = Boolean(value);
 		},
 		addHook,
-		wrapService,
+		patchService,
 		wrapFetch,
 		writeOverride,
 		log,
@@ -84,8 +87,7 @@ export function createHost({ ctx, logger, profileName, patchPath, notify, root }
 		if (hooksOf) {
 			hooksOf.length = 0; // 保留 Map 键使事件分发快速跳过
 		}
-		const wrapsOf = wrapped.get(scriptName);
-		if (wrapsOf) wrapsOf.length = 0;
+		dropServicePatches(scriptName);
 		dropFetchRules(scriptName);
 		host.removeLedgerEntries(scriptName);
 		log.warn(`脚本 ${scriptName} 已被隔离: ${reason}`);
@@ -184,23 +186,149 @@ export function createHost({ ctx, logger, profileName, patchPath, notify, root }
 		return emitAsync(event, payload, () => payload).then(({ result }) => result);
 	}
 
-	/** 服务包装注册（洋葱式）。实际应用由宿主在服务实例化点执行；返回撤销函数。 */
-	function wrapService(scriptName, serviceName, wrapper) {
-		let list = wrapped.get(scriptName);
-		if (!list) {
-			list = [];
-			wrapped.set(scriptName, list);
-		}
-		const entry = { serviceName, wrapper, applied: false };
-		list.push(entry);
-		log.debug(`服务包装登记: ${serviceName}（多数服务需重启生效）`);
-		return () => {
-			const idx = list.indexOf(entry);
-			if (idx >= 0) list.splice(idx, 1);
-		};
+	/**
+ * 服务打补丁（原语④）。
+ *
+ * 叫 patch 不叫 wrap：cordis 的服务是只读属性，没法「包装」成新对象再塞回去
+ * （ctx.set 只能改自己提供的服务），所以这里做的是拿到活实例、由 mutator 原地改它。
+ * 三个必须处理好的点：
+ *   1. 服务可能还没提供（本插件激活早于目标服务）→ 用 ctx.inject 等服务门闩打开再打。
+ *   2. 同一脚本对同一服务重复调用必须幂等（重载/热更新会重跑 activate）。
+ *   3. mutator 可以返回一个 cleanup，用于隔离或卸载时还原。
+ *
+ * @param {string} scriptName
+ * @param {string} serviceName cordis 服务名
+ * @param {(live: any, ctx: any) => (void | (() => void))} mutator 拿到活实例原地改
+ * @returns {() => void} 撤销函数（幂等）
+ */
+function patchService(scriptName, serviceName, mutator) {
+	if (typeof serviceName !== 'string' || serviceName === '') {
+		throw new Error('api.service.patch: serviceName 必须是非空字符串');
 	}
+	if (typeof mutator !== 'function') {
+		throw new Error('api.service.patch: mutator 必须是函数');
+	}
+	if (failed.has(scriptName)) return () => {};
 
-	/** 配置覆写落盘（写当前激活 profile 的 patch.yml 管理区块）。 */
+	const live = serviceValue(serviceName);
+	if (live !== undefined) return applyServicePatch(scriptName, serviceName, mutator, live);
+
+	// 服务还没到位：起一个以该服务为门闩的子 fiber，到位后再打补丁。
+	let dispose = null;
+	let child = null;
+	try {
+		child = ctx.inject([serviceName], (scope) => {
+			const value = serviceValue(serviceName, scope);
+			if (value === undefined) return;
+			dispose = applyServicePatch(scriptName, serviceName, mutator, value);
+		});
+	} catch (error) {
+		log.warn(`服务补丁 ${serviceName} 等待失败（脚本 ${scriptName}）: ${error?.message ?? error}`);
+		return () => {};
+	}
+	log.debug(`服务补丁登记: ${serviceName}（等待服务提供；脚本 ${scriptName}）`);
+	return () => {
+		try {
+			dispose?.();
+		} catch { /* 尽力 */ }
+		dispose = null;
+		try {
+			child?.dispose?.();
+		} catch { /* 尽力 */ }
+	};
+}
+
+/** 读服务活实例（读不到就 undefined，绝不抛）。 */
+function serviceValue(serviceName, scope = ctx) {
+	try {
+		const value = scope.get?.(serviceName);
+		return value === null ? undefined : value;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * 对已就绪的活实例打补丁（幂等；失败即隔离该脚本）。
+ *
+ * 叠加与摘除的顺序规则：同一服务上的多个脚本补丁按应用顺序叠加；摘除中间某一层时，
+ * 先把叠在它上面的几层还原、摘掉目标层、再把上面几层按顺序重打一遍。
+ * 所以 mutator 必须写成「根据当前实例算出该变成什么样」的纯应用（可以重跑），
+ * cleanup 必须能把它那一层抹掉——这样任意顺序摘除都不会把别人的补丁一起带走。
+ */
+function applyServicePatch(scriptName, serviceName, mutator, live) {
+	let record = servicePatches.get(serviceName);
+	// 活实例换了（提供者重载）：旧补丁打在死对象上，整体作废重来。
+	if (record && record.live !== live) {
+		for (const entry of [...record.entries]) entry.dispose();
+		record = undefined;
+	}
+	if (!record) {
+		record = { live, entries: [] };
+		servicePatches.set(serviceName, record);
+	}
+	const existing = record.entries.find((e) => e.script === scriptName);
+	if (existing) return existing.dispose; // 幂等：重跑 activate 不会叠第二层
+
+	const entry = { script: scriptName, mutator, cleanup: null, dispose: null, apply: null };
+	entry.apply = () => {
+		const cleanup = mutator(record.live, ctx);
+		entry.cleanup = typeof cleanup === 'function' ? cleanup : null;
+	};
+	entry.dispose = () => {
+		const idx = record.entries.indexOf(entry);
+		if (idx < 0) return;
+		// 先按后进先出摘掉叠在它上面的层（并记住，稍后重打）
+		const above = record.entries.slice(idx + 1);
+		for (const upper of [...above].reverse()) {
+			record.entries.splice(record.entries.indexOf(upper), 1);
+			try {
+				upper.cleanup?.();
+			} catch (error) {
+				log.warn(`服务补丁还原失败（${serviceName}，脚本 ${upper.script}）: ${error?.message ?? error}`);
+			}
+		}
+		record.entries.splice(record.entries.indexOf(entry), 1);
+		try {
+			entry.cleanup?.();
+		} catch (error) {
+			log.warn(`服务补丁还原失败（${serviceName}，脚本 ${scriptName}）: ${error?.message ?? error}`);
+		}
+		// 把上面几层重新打回去，顺序不变
+		for (const upper of above) {
+			record.entries.push(upper);
+			try {
+				upper.apply();
+			} catch (error) {
+				record.entries.splice(record.entries.indexOf(upper), 1);
+				quarantine(upper.script, `服务补丁 ${serviceName} 重打失败: ${error?.stack ?? error}`);
+			}
+		}
+		if (record.entries.length === 0) servicePatches.delete(serviceName);
+	};
+	record.entries.push(entry);
+	try {
+		entry.apply();
+	} catch (error) {
+		record.entries.splice(record.entries.indexOf(entry), 1);
+		if (record.entries.length === 0) servicePatches.delete(serviceName);
+		quarantine(scriptName, `服务补丁 ${serviceName} 应用失败: ${error?.stack ?? error}`);
+		return () => {};
+	}
+	log.info(`服务补丁已应用: ${serviceName}（脚本 ${scriptName}）`);
+	return entry.dispose;
+}
+
+/** 摘除某脚本的全部服务补丁（隔离/卸载用）。 */
+function dropServicePatches(scriptName) {
+	for (const record of [...servicePatches.values()]) {
+		for (const entry of [...record.entries]) {
+			if (entry.script === scriptName) entry.dispose();
+		}
+	}
+}
+
+/** 配置覆写落盘（写当前激活 profile 的 patch.yml 管理区块）。 */
 	function writeOverride(scriptName, path, value) {
 		writeScriptOverrides(patchPath, scriptName, [{ path, value }]);
 	}
@@ -346,6 +474,13 @@ export function createHost({ ctx, logger, profileName, patchPath, notify, root }
 		const scriptPath = join(pkg.dir, file);
 		// ?v=mtime：文件改过就必须拿到新代码（ESM 按 URL 缓存），否则「改脚本 → 重载」会静默无效
 		const stamp = statSync(scriptPath).mtimeMs;
+		// ESM 加载前先查 CommonJS 记号：`require is not defined in ES module scope`
+		// 是运行期错误，node --check 查不出来，真跑起来只会变成一句「脚本已隔离」。
+		const source = readFileSync(scriptPath, 'utf8');
+		const cjsHits = findCommonJsTokens(source);
+		if (cjsHits.length > 0) {
+			throw new Error(`脚本用了 CommonJS 记号（${cjsHits.map((h) => h.token).join('、')}），但脚本包按 ES module 加载：请改用 import / export`);
+		}
 		const mod = await import(`${pathToFileURL(scriptPath).href}?v=${stamp}`);
 		const exporter = mod.default ?? mod;
 		// api 实例绑定脚本身份
@@ -359,7 +494,7 @@ export function createHost({ ctx, logger, profileName, patchPath, notify, root }
 					return debugEnabled;
 				},
 				addHook: (n, e, h) => addHook(n, e, h),
-				wrapService: (n, s, w) => wrapService(n, s, w),
+				patchService: (n, s, m) => patchService(n, s, m),
 				wrapFetch: (n, m, h) => wrapFetch(n, m, h),
 				createIdleSignal,
 				wrapResponseBody,
@@ -382,7 +517,11 @@ export function createHost({ ctx, logger, profileName, patchPath, notify, root }
 	function unloadAll() {
 		disposeBridges();
 		hooks.clear();
-		wrapped.clear();
+		// 服务补丁：先还原再清表（顺序反了 cleanup 就找不到 record 了）。
+		for (const record of [...servicePatches.values()]) {
+			for (const entry of [...record.entries]) entry.dispose();
+		}
+		servicePatches.clear();
 		// fetch 规则全清 + 还原全局 fetch（卸载即净，不留补丁）。
 		fetchRules.length = 0;
 		uninstallFetchPatch();
@@ -416,13 +555,14 @@ export function createHost({ ctx, logger, profileName, patchPath, notify, root }
 		unloadAll,
 		emit,
 		quarantine,
+		patchService,
 		collectClientScripts,
 		get state() {
 			return {
 				loadedScripts: [...loadedScripts.keys()],
 				failed: [...failed],
 				hooks: hooks.size,
-				wrapped: wrapped.size,
+				servicePatches: [...servicePatches.entries()].map(([name, record]) => ({ name, scripts: record.entries.map((e) => e.script) })),
 				fetchRules: fetchRules.map((r) => r.scriptName),
 				fetchPatched,
 				bridges: [...bridges.keys()],

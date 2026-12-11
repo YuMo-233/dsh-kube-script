@@ -8,7 +8,7 @@ import assert from 'node:assert';
 import { writeScriptOverrides, readLedger, removeScriptEntries } from '../lib/patch-ledger.js';
 import { findBareYamlSeparator } from '../lib/shared.js';
 
-const dir = mkdtempSync(join(tmpdir(), 'kubejs-ledger-'));
+const dir = mkdtempSync(join(tmpdir(), 'dks-ledger-'));
 const patchPath = join(dir, 'cordis.patch.yml');
 
 // 预置一份“真实风格”的 patch.yml（手写条目 + agent-sync 区块）
@@ -28,7 +28,7 @@ writeFileSync(patchPath, `# Your patch layer
 // 1. 追加两个脚本的覆写
 writeScriptOverrides(patchPath, 'scriptA', [
 	{ path: 'llm-deepseek.config.baseURL', value: 'https://mirror.example.com/v1' },
-	{ path: 'dsh-kubejs.debug', value: true }
+	{ path: 'dsh-kube-script.debug', value: true }
 ]);
 
 // 2. 回读
@@ -86,7 +86,7 @@ assert.equal(findBareYamlSeparator(healed), null, '写入结果不应含裸分�
 assert(findBareYamlSeparator('# --- ok ---') === null, '注释行不算违规');
 assert(findBareYamlSeparator('---')?.line === 1, '顶格 --- 应认');
 assert(findBareYamlSeparator('  --- ')?.line === 1, '缩进 --- 应认');
-assert(findBareYamlSeparator('--- dsh-kubejs managed BEGIN ---')?.line === 1, '裸标记行应认');
+assert(findBareYamlSeparator('--- dsh-kube-script managed BEGIN ---')?.line === 1, '裸标记行应认');
 assert(findBareYamlSeparator('...')?.line === 1, '文档结束符 ... 应认');
 assert(findBareYamlSeparator('----') === null, '四个横杠不是分隔符，不应误报');
 assert(findBareYamlSeparator('a: ---') === null, '值里含 --- 不应误报');

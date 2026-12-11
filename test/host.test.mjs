@@ -1,6 +1,6 @@
 /**
  * 扫描器 + host 离线测试：fixture 脚本目录扫描、脚本加载、故障隔离、waterfall emit。
- * 不依赖 DSH 运行时（ctx 用 stub），也不依赖真实 ~/.dsh/dsh-kubejs（自带 fixture）。
+ * 不依赖 DSH 运行时（ctx 用 stub），也不依赖真实 ~/.dsh/dsh-kube-script（自带 fixture）。
  */
 import assert from 'node:assert';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -10,8 +10,8 @@ import { scanPackages } from '../lib/scanner.js';
 import { createHost } from '../host.js';
 
 // ---- fixture：临时脚本根目录 + 两个示例包 ----
-const tmp = mkdtempSync(join(tmpdir(), 'dsh-kubejs-test-'));
-const root = join(tmp, 'dsh-kubejs');
+const tmp = mkdtempSync(join(tmpdir(), 'dsh-kube-script-test-'));
+const root = join(tmp, 'dsh-kube-script');
 process.env.DSH_HOME = tmp; // 满足 shared.scriptsRoot() 的默认路径推导（本测试显式传 root，不受其影响）
 mkdirSync(join(root, 'server_scripts', 'demo-server'), { recursive: true });
 writeFileSync(join(root, 'server_scripts', 'demo-server', 'manifest.json'), JSON.stringify({
@@ -149,5 +149,85 @@ assert(summary3.loaded === 2, '重载后仍应加载 2 个 server 脚本');
 const out2 = await host.emit('agent/pre-step', { step: 1 });
 console.log('after script edit:', JSON.stringify(out2));
 assert(out2?.delayHint === 707, '改脚本后重载应执行新代码（缓存击穿失效）');
+
+
+// ---- 6. service.patch：活实例原地改、幂等、cleanup 还原、服务迟到自动补 ----
+{
+	// stub ctx：get 读 services 表；inject(names, cb) 立刻用同一个 ctx 调 cb（模拟服务已就位）
+	const services = new Map();
+	const makeCtx = () => ({
+		get: (name) => services.get(name),
+		inject: (names, cb) => {
+			const scope = makeCtx();
+			cb(scope);
+			return { dispose() {} };
+		}
+	});
+	const patchHost = createHost({ ctx: makeCtx(), logger: null, profileName: 'desktop', patchPath: join(tmp, 'cordis.patch.yml'), root: join(tmp, 'dsh-kube-script') });
+	const live = { resolve() { return 'original'; } };
+	services.set('tools', live);
+
+	let cleanupCalls = 0;
+	const disposeA = patchHost.patchService('scriptA', 'tools', (target) => {
+		target.resolve = () => 'patched';
+		return () => {
+			cleanupCalls += 1;
+			target.resolve = () => 'original';
+		};
+	});
+	assert(live.resolve() === 'patched', 'patchService 应原地改活实例');
+	assert(patchHost.state.servicePatches.length === 1, 'state 应记录一条服务补丁');
+
+	// 幂等：同一脚本重复打补丁不叠第二层
+	const disposeAgain = patchHost.patchService('scriptA', 'tools', () => {
+		throw new Error('不该被再次调用');
+	});
+	assert(live.resolve() === 'patched', '重复打补丁应幂等');
+
+	// 第二个脚本可以叠在同一个服务上
+	const disposeB = patchHost.patchService('scriptB', 'tools', (target) => {
+		const inner = target.resolve;
+		target.resolve = () => `b(${inner()})`;
+		return () => {
+			target.resolve = inner;
+		};
+	});
+	assert(live.resolve() === 'b(patched)', '同一服务上的多个脚本补丁应按应用顺序叠加');
+
+	// 摘除脚本 A 只还原 A 那一层
+	disposeA();
+	assert(cleanupCalls === 1, 'cleanup 应被调用一次');
+	assert(live.resolve() === 'b(original)', '摘除 A 后应只剩 B 的补丁');
+	disposeAgain(); // 幂等撤销
+	assert(cleanupCalls === 1, '重复撤销不该再调 cleanup');
+
+	// 隔离脚本 B：它打在服务上的补丁必须一起撤销
+	patchHost.quarantine('scriptB', '测试隔离');
+	assert(live.resolve() === 'original', '隔离脚本应摘除其服务补丁');
+	assert(patchHost.state.servicePatches.length === 0, '隔离后不该残留服务补丁记录');
+
+	// 服务迟到：注册时服务还没提供，提供后自动补上
+	delete services.tools;
+	services.delete('tools');
+	const lateCtx = {
+		get: (name) => services.get(name),
+		inject: (names, cb) => {
+			// 记下回调，等「服务提供」后再跑
+			lateCallbacks.push(() => cb(lateCtx));
+			return { dispose() { lateCallbacks.length = 0; } };
+		}
+	};
+	const lateCallbacks = [];
+	const lateHost = createHost({ ctx: lateCtx, logger: null, profileName: 'desktop', patchPath: join(tmp, 'cordis.patch.yml'), root: join(tmp, 'dsh-kube-script') });
+	lateHost.patchService('scriptC', 'late', (target) => {
+		target.ready = true;
+	});
+	assert(lateCallbacks.length === 1, '服务未提供时应挂等待回调');
+	const lateLive = {};
+	services.set('late', lateLive);
+	lateCallbacks[0]();
+	assert(lateLive.ready === true, '服务到位后补丁应自动应用');
+	console.log('service.patch tests OK');
+}
 
 console.log('host tests OK');
