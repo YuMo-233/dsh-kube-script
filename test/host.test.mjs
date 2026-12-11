@@ -228,6 +228,24 @@ assert(out2?.delayHint === 707, '改脚本后重载应执行新代码（缓存�
 	lateCallbacks[0]();
 	assert(lateLive.ready === true, '服务到位后补丁应自动应用');
 	console.log('service.patch tests OK');
+
+// ---- 7. CommonJS 记号：包状态必须是 invalid，不能是「ok + 一句原因」 ----
+{
+	const cjsDir = join(root, 'server_scripts', 'zz-cjs-example');
+	mkdirSync(cjsDir, { recursive: true });
+	writeFileSync(join(cjsDir, 'manifest.json'), JSON.stringify({ target: 'demo-target' }));
+	writeFileSync(join(cjsDir, 'legacy.js'), "const fs = require('node:fs');\nexport function activate() {}\n");
+	const summary4 = await host.loadAll();
+	const pkg = summary4.packages.find((p) => p.name === 'zz-cjs-example');
+	assert(pkg, 'CJS 包应出现在扫描结果里');
+	assert.strictEqual(pkg.status, 'invalid', 'CJS 记号的包状态必须是 invalid（标 ok 会让人去别处排查）');
+	assert(pkg.reasons.some((r) => r.includes('CommonJS')), '原因里应点名 CommonJS 记号');
+	assert.deepStrictEqual(pkg.scripts[0].commonJs, ['require(...)'], '应记录命中的记号');
+	const loadedNames = summary4.failed.map((f) => f.script);
+	assert(!loadedNames.includes('legacy'), 'CJS 脚本不该被加载执行');
+	rmSync(cjsDir, { recursive: true, force: true });
+}
+console.log('commonjs detection tests OK');
 }
 
 console.log('host tests OK');
