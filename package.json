@@ -2,14 +2,17 @@
   "name": "dsh-kube-script",
   "version": "0.2.0",
   "type": "module",
-  "description": "dsh-kube-script —— DSH 插件修改者：用独立脚本包定制其他插件，不改任何插件源码",
+  "description": "给 DSH 插件打补丁：用独立脚本包改别人的插件行为，不用 fork、不改源码",
   "license": "MIT",
   "keywords": [
     "dsh",
     "dsh-plugin",
-    "script-pack",
-    "plugin-modifier",
-    "hot-patch"
+    "dsh-bundle",
+    "dsh-skill",
+    "patch",
+    "plugin-patch",
+    "kubejs",
+    "script-pack"
   ],
   "repository": {
     "type": "git",
@@ -18,6 +21,8 @@
   "bugs": {
     "url": "https://github.com/YuMo-233/dsh-kube-script/issues"
   },
+  "homepage": "https://github.com/YuMo-233/dsh-kube-script#readme",
+  "author": "YuMo (https://github.com/YuMo-233)",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -30,20 +35,18 @@
     "lib",
     "skill",
     "cordis.patch.yml",
+    "assets",
+    "docs",
     "README.md",
     "LICENSE"
   ],
-  "dependencies": {
-    "@deepseek-ai/cordis": "^4.0.4"
-  },
   "engines": {
     "node": ">=22.5.0"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "prepublishOnly": "npm test"
   },
-  "author": "YuMo (https://github.com/YuMo-233)",
-  "homepage": "https://github.com/YuMo-233/dsh-kube-script#readme",
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

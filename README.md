@@ -1,335 +1,170 @@
 # dsh-kube-script
 
-> DSH 插件修改者 —— 用独立脚本包定制其他已安装插件，**不改任何插件源码**。
+[![CI](https://github.com/YuMo-233/dsh-kube-script/actions/workflows/node.js.yml/badge.svg)](https://github.com/YuMo-233/dsh-kube-script/actions/workflows/node.js.yml)
+[![License](https://img.shields.io/github/license/YuMo-233/dsh-kube-script)](LICENSE)
+![Node](https://img.shields.io/badge/node-%3E%3D22.5-blue?logo=node.js&logoColor=white)
 
-灵感来自 Minecraft 的 KubeJS：想改别的 mod，不是去改它的源码，而是写一个脚本项目丢进 `kubejs/` 目录。dsh-kube-script 把这套模式搬进 DSH：
+**插件更新一次，你的补丁就废一次。**
 
-- **插件（修改者）与脚本（修改）分离** —— dsh-kube-script 自己是普通 DSH 插件，只负责加载修改脚本；
-- 脚本集中放在独立目录，与插件代码完全隔离，**插件更新、重装都不会丢修改**；
-- 脚本按「目标插件」分包声明依赖，目标插件没装或版本失配时**整包禁用并报警**，绝不静默失效。
+装好的插件行为不对，上游还没修。你想改一行，就得 fork 整个仓库、或者直接动 `node_modules` 里那个明天会被覆盖的文件。
+dsh-kube-script 给这件事另一种做法：`~/.dsh/dsh-kube-script/` 下建一个脚本包，声明它改的是哪个插件，然后写十来行 JS 把行为掰过来。
+**不 fork、不改源码、不动 `node_modules`，插件更新也不丢。**
 
-> 名字里的 kube-script 只是向 KubeJS 致敬的写法。这是一套 **DSH 插件脚本系统**，和 Minecraft、KubeJS 模组、任何 Minecraft 服务端都没有关系。
+![管理面板](assets/panel.png)
 
-## 解决什么问题
-
-让 AI（或你自己）直接改已安装插件的文件是很脆弱的：
-
-| 直接改插件文件 | 用 dsh-kube-script 脚本 |
-|---|---|
-| 插件一更新修改就没了 | 修改独立存放，更新不丢 |
-| 改坏会拖垮 DSH 启动 | 脚本异常只禁用自己 + 通知报警 |
-| 修改散落各处没法 review | 集中目录 + 统一管理面板 |
-| 配置覆写没法精确回滚 | 配置覆写有账本，可逐条摘除 |
-
-## 四个原语
-
-脚本通过 `activate(api)` 拿到四个原语，全部作用于**已经存在的东西**：
-
-| 原语 | 作用 | 平面 |
-|---|---|---|
-| `api.on(event, handler)` | 事件钩子（真实挂在宿主 cordis 事件上；waterfall 语义见下） | server |
-| `api.config.override(path, value)` | 配置覆写（写入 profile `cordis.patch.yml` 的托管区块，带账本可精确摘除） | server |
-| `api.service.patch(name, mutator)` | 服务打补丁（拿到活实例原地改，返回 cleanup 用于还原） | server |
-| `api.fetch.wrap(matcher, handler)` | 全局 fetch 拦截（洋葱式，运行时即时生效，无需重启） | server |
-
-client 平面另有 `api.slot(...)`（向 client 槽位注册 UI 组件）。
-
-### 事件钩子
-
-```js
-export function activate(api) {
-	// 只看不动：返回 undefined 就是完全透传，绝不干扰 DSH
-	api.on('agent/pre-step', (payload) => {
-		api.log.debug('当前步:', payload.step);
-	});
-
-	// 改决策：一定要先 await next() 拿到宿主的内建决策，再 spread 它
-	api.on('agent/pre-step', async (payload, next) => {
-		const decision = await next();          // { kind: 'enter', messages: [...] }
-		return { ...decision, delayHint: 800 };
-	});
-
-	// 拦截：不调 next()，直接返回自己的决策（宿主内建逻辑不再执行）
-	api.on('tools/pre-execute', (exec) => exec.name === 'some_write_tool'
-		? { kind: 'cancel', reason: '本会话禁止脚本自我改写' }
-		: undefined);
-}
-```
-
-三条纪律：
-
-1. **不拥有决策就返回 undefined**（透传），别自造对象 —— 自造会顶掉宿主的内建决策字段。
-2. **想改就先 `await next()`**，再 spread 它的返回值。
-3. **钩子是异步的**，handler 可以是 async；慢 handler 会拖慢事件（这本身就是节奏控制能力）。
-
-### 服务打补丁
-
-```js
-export function activate(api) {
-	return {
-		dispose() {}
-	};
-}
-
-// 更典型的用法：拿到活服务实例，原地改它
-export function activate(api) {
-	api.service.patch('tools', (tools, ctx) => {
-		const original = tools.get;
-		tools.get = (name) => { api.log.debug('取工具:', name); return original(name); };
-		// 返回 cleanup，隔离/卸载时会调用它把这一层抹掉
-		return () => { tools.get = original; };
-	});
-}
-```
-
-要点：
-
-- 服务是**只读属性**，包不成新对象塞回去 —— 能做的只有拿到活实例改它，所以原语叫 `patch` 不叫 `wrap`。
-- 同一脚本对同一服务**幂等**：重载不会叠第二层。
-- 多个脚本打同一服务时按应用顺序叠加；摘除中间某一层时，插件会先把上面几层还原、摘掉目标层、再按原顺序重打一遍。所以 `mutator` 必须写成「根据当前实例算出该变成什么样」的可重跑逻辑，`cleanup` 必须能只抹掉自己那一层。
-- 服务还没提供时自动等它到位再打，不用脚本自己轮询。
-- 打补丁失败 = 隔离该脚本 + 报警，不会拖垮别人。
-
-### 配置覆写
-
-```js
-api.config.override('ui-chat.transcriptView', 'detailed');
-```
-
-### fetch 拦截
-
-```js
-export function activate(api) {
-	api.fetch.wrap({ urlIncludes: '/v1/chat/completions' }, async (request, next, helpers) => {
-		// 把「整条请求一刀切超时」换成「没字节流动才超时」的看门狗
-		const idle = helpers.createIdleSignal({ firstByteMs: 60_000, idleMs: 300_000, upstream: request.signal });
-		request.init.signal = idle.signal;
-
-		const res = await next();                          // 返回 undefined 则由框架代发
-		return helpers.wrapResponseBody(res, idle.pulse, idle.dispose);
-	});
-}
-```
-
-要点：
-
-- `matcher` 三种形态：函数 `(info) => boolean`、声明式 `{ urlIncludes, urlRegex, method, headers }`、省略或 `'*'` 匹配全部（慎用）。
-- `request.init` 是**可改写的浅拷贝**：mutate 它的 `signal` / `method` / `headers` 即可改请求，不会污染调用方对象。
-- handler 返回 `undefined` = 你没代发，框架按 `request` 当前状态代发；返回 `Response` = 你已代发或自构造。
-- `helpers.createIdleSignal(opts)` 内置空闲看门狗：首字节阈值 `firstByteMs`（默认 60s）+ 空闲阈值 `idleMs`（默认 300s，每来一个 chunk 重新上弦），`upstream` 可挂外部取消信号联动。解决「持续吐 token 的长思考流被墙钟总超时误杀」。
-- 首次注册时装 `globalThis.fetch` 补丁，最后一条规则移除即还原，**卸载即净**；规则按注册顺序派发。
-
-## 应用内怎么用（给 AI / 自动化）
-
-本插件不注册任何工具，但**随包带一个同名技能** `dsh-kube-script`：装好插件，会话的技能目录里就有它，AI 不需要你另外教。
-
-技能正文在 `skill/SKILL.md`（插件通过 `ctx.skills.registerProvider` 挂上去，和磁盘上的 skills 目录多来源合并），参考文件在 `skill/references/`。改了这些文件不用重启，技能正文是按需读盘的。
-
-不想走技能、直接读接口：
-
-- `GET /dsh-kube-script/panel` —— 返回 `{ ok, root, profile, debug, state, clientScripts, ledger }`，`state.packages` 里是全部脚本包与状态。
-- `POST /dsh-kube-script/panel` —— `{ action: 'reload' }` 热重载全部脚本包；`{ action: 'setEnabled', name, enabled }` 启停单个包（写回它的 `manifest.json`）；`{ action: 'setDebug', value }` 切调试日志。
-
-路由只绑 `127.0.0.1`，本机直连即可，无需鉴权。
+> 名字借自 Minecraft 的 [KubeJS](https://kubejs.com/)——它让你用独立脚本改模组，而不动模组源码。这里改的是 DSH 插件。两者机制不同，只共享这一条设计哲学。
 
 ## 安装
 
-### 方式一：DSH 官方插件管理器（推荐）
+已经装过 `@deepseek-ai/dsh` CLI 的话，把 `npx @deepseek-ai/dsh` 换成 `dsh` 即可。
 
-在 DSH Desktop 的「插件」面板里填：
-
+```sh
+# 从 GitHub 装（推荐，跟随默认分支）
+npx @deepseek-ai/dsh plugin --profile web add github:YuMo-233/dsh-kube-script
 ```
-github:YuMo-233/dsh-kube-script
+
+桌面版用户在插件管理界面里搜 `dsh-kube-script` 安装，或把 `web` 换成 `desktop`。
+
+<details>
+<summary>没有 git，或者连不上 GitHub？</summary>
+
+改走 tarball，pnpm 直接下载解压，不需要 git 二进制：
+
+```sh
+npx @deepseek-ai/dsh plugin --profile web add https://github.com/YuMo-233/dsh-kube-script/archive/refs/tags/v0.2.0.tar.gz
 ```
 
-或直接填仓库地址 `https://github.com/YuMo-233/dsh-kube-script`。官方安装器会自动完成拉包、bundles 登记、`cordis.patch.yml` 注册，装完重启即可。
+注意这条把版本钉死在 URL 里。升级时把 `v0.2.0` 换成新 tag 重新装一次。
 
-### 方式二：开发安装（link，改代码即时生效）
+</details>
 
-```bash
-# 1. clone 到任意位置
+<details>
+<summary>要改这个插件的源码？</summary>
+
+```sh
 git clone https://github.com/YuMo-233/dsh-kube-script.git
-
-# 2. junction（或复制）进 DSH profile 的 node_modules
-#    Windows:
-mklink /J "%DSH_HOME%\profiles\desktop\node_modules\dsh-kube-script" "<clone 路径>"
-
-# 3. 在 profile 的 package.json 里登记
-#    dependencies 加：  "dsh-kube-script": "link:<clone 路径>"
-#    dsh.profile.bundles 数组加："dsh-kube-script"
-
-# 4. 在 profile 的 cordis.patch.yml 里注册插件
-- insert:
-    - id: dsh-kube-script
-      name: 'dsh-kube-script'
-
-# 5. 重启 DSH Desktop
+cd dsh-kube-script
+npx @deepseek-ai/dsh plugin --profile web add .
 ```
 
-## 脚本目录
+pnpm 建软链，改代码重启 DSH 即生效。手改 profile 的 `package.json` 和 `cordis.patch.yml` 是多余且有害的——插件包自带 `dsh.bundle.patch`，装完由 profile 自动登记。
 
-脚本不放在插件里，而是放在 DSH 数据目录（默认 `~/.dsh/`）：
+</details>
 
-```
-~/.dsh/dsh-kube-script/
-├── server_scripts/          # server 平面：事件钩子 / 配置覆写 / 服务补丁（Node 侧，ESM）
-│   └── snowluma-humanize/
-│       ├── manifest.json    # 声明目标插件
-│       └── humanize.js
-└── client_scripts/          # client 平面：槽位 UI（浏览器执行，纯脚本体）
-    └── cachebilling-stats/
-        ├── manifest.json
-        └── stats.js
-```
+装完重启 DSH。侧边栏出现「脚本」图标（桌面版），或者直接开 `/dsh-kube-script/panel`。
 
-**manifest.json**（包的唯一声明入口）：
+## 60 秒跑通
+
+建两个文件。`manifest.json` 声明你是谁、改哪个插件：
 
 ```json
 {
-  "target": "qq-bridge",
-  "targetRange": ">=1.0.0 <2.0.0",
-  "description": "让 snowluma 的回复更有人味",
-  "author": "YuMo233",
+  "target": "dsh-better-edit",
+  "author": "you",
+  "description": "把每次工具调用的名字打到日志",
   "disabled": false
 }
 ```
 
-- `target`（必填）：目标插件包名；`targetRange`（可选）：semver 范围（支持 `^ ~ >= > < <= =` 及空格 AND 组合）。
-- `author`（可选）：**作者署名，写真正作者的名字**（不是工具名 —— dsh-kube-script 是工具不是作者，也不是来源插件名；沿用别人的脚本保留原作者）。面板包卡片右上角会以灰色标签显示。
-- 包内 `.js` 自动扫描发现；包内脚本**禁止互相 import**（脚本是叶子，不是构建块）。
-- 失配以包为单位：目标未安装或版本不满足 → **整包禁用 + 日志 + notify 报警**。
-- 包内可放可选的 `profiles` 白名单，限制脚本只作用于特定 profile。
+`log-tools.js` 干活：
 
-## 管理面板
-
-client 平面在左侧边栏注册「脚本」入口（排在「插件」按钮旁），点击后在主面板区打开管理页：浏览全部脚本包（状态徽章 / 失配红标）、client 脚本执行状态、配置覆写账本、热重载、调试开关。数据走同源路由 `/dsh-kube-script/panel`。
-
-## 配置覆写账本
-
-`api.config.override` 不直接改内存配置，而是把覆写写进 profile 的 `cordis.patch.yml` 托管区块：
-
-```yaml
-# --- dsh-kube-script managed BEGIN ---
-# script: snowluma-humanize/humanize.js
-- id: qq-bridge
-  config:
-    reply:
-      humanize: true
-# --- dsh-kube-script managed END ---
+```js
+export function activate(api) {
+	api.service.patch('tools', (tools) => {
+		const original = tools.get;
+		tools.get = (name, ...rest) => {
+			api.log.info('tool:', name);
+			return original(name, ...rest);
+		};
+		return () => { tools.get = original; };   // 返回还原钩子，禁用/卸载时调用
+	});
+}
 ```
 
-每个条目带 `# script:` 归属注释；脚本删除或失配时**精确摘除自己的条目**，手工写的其他配置不受影响。
+放进 `~/.dsh/dsh-kube-script/server_scripts/log-tools/`，面板上点「热重载」，立刻生效。
+把 `disabled` 改成 `true` 或者整个目录删掉，再重载一次就干净还原。
 
-同一插件实例（同 `- id:`）**分多次写不同路径是累加而非覆盖**：账本按 (包 id + 配置路径) 深合并，写第二次不会抹掉第一次的键。
+`target` 是道门闩：目标插件没装、或者 `targetRange` 版本对不上，这个包就被**整包禁用并在面板报警**，绝不静默失效。它不限制脚本能碰什么——上面那个脚本改的是 DSH 自己的 `tools` 服务，和 `target` 填谁无关。
 
-托管区块的标记行**必须**以 `#` 开头，写成裸 `--- ... managed BEGIN ---` 会让 DSH 起不来 —— 详见下面「已知坑与硬约束」。
+## 它能干什么
 
-## 故障隔离
+这三个是真实在用的脚本包，都是「上游还没修，先自己补上」：
 
-- 脚本抛异常只禁用脚本自己 + notify 报警，**绝不拖垮 DSH 启动**；
-- 运行期钩子异常只记日志；
-- `dsh-kube-script.debug` 配置（或面板开关）打开后输出 `api.log.debug` 调试日志。
+| 脚本包 | 目标插件 | 修的是什么 | 怎么修的 |
+|---|---|---|---|
+| `tools-step-admission-fix` | `dsh-better-edit` | DSH 0.2.2-rc.5 步骤准入快照过严，插件在模型响应期间重注册同名工具就间歇性 `unknown tool` | 把准入比对放宽成「定义对象相同即有效」 |
+| `claude-hooks-hidden-console` | `dsh-claude-compat` | Windows 下 Claude Code hooks 每跑一次闪一个黑框 | 给 detached 子进程补 `windowsHide` |
+| `auto-memory-pending-fix` | `dsh-auto-memory` | 导入角标把 Claude 侧的硬链接副本重复计数，数字虚高 | 只统计真正未同步的条目 |
 
-## 热重载（尽力）
+## 四个原语
 
-| 修改内容 | 生效方式 |
+脚本的 `activate(api)` 拿到四个原语，全部作用于**已经存在的东西**——不新建服务，只改活的实例：
+
+| 原语 | 一句话 | 典型用途 |
+|---|---|---|
+| `api.service.patch(name, fn)` | 把插件提供的服务换成你的版本 | 改返回值、加字段、补一个方法 |
+| `api.on(event, handler)` | 在别的插件做决定的那一刻插一脚 | 改准入判定、拦下一次调用 |
+| `api.fetch.wrap(matcher, fn)` | 在 HTTP 层截别人的请求 | 改 baseURL、mock 响应、加日志 |
+| `api.config.override(path, value)` | 改别人 `cordis.patch.yml` 里的配置 | 调默认值，不碰原文件 |
+
+client 平面另有 `api.slot(...)` 往界面槽位挂组件。
+
+每个原语的完整语义、水位线和坑：[**docs/primitives.md**](docs/primitives.md)。
+
+## 不止修 bug
+
+同一套原语也能往上加东西：
+
+- **给插件补一个出口**：拦截 `fetch`，把所有发往官方 API 的请求转到自建网关，插件本身一行不改。
+- **给界面加一块**：往 client 槽位注册一个组件，把某个插件没暴露的统计数字显示出来。
+
+## 和 KubeJS 的关系
+
+|  | KubeJS（Minecraft） | dsh-kube-script |
+|---|---|---|
+| 改什么 | 模组行为 | DSH 插件行为 |
+| 怎么改 | 注册表 / 事件总线 | 服务替换 / 事件钩子 / fetch 拦截 |
+| 动不动源码 | 不动 | 不动 |
+| 脚本语言 | JS（Rhino） | JS（Node ESM） |
+
+除了这条设计哲学，两者没有任何关系。这不是 Minecraft 插件。
+
+## 脚本目录
+
+```
+~/.dsh/dsh-kube-script/
+├── server_scripts/          # Node 侧，插件加载时激活
+│   └── my-fix/
+│       ├── manifest.json    # target / targetRange / description / disabled
+│       └── fix.js           # export function activate(api) { ... }
+└── client_scripts/          # 浏览器侧，页面加载时执行
+    └── my-ui/
+        ├── manifest.json
+        └── ui.js            # 不能 import/export，由 new Function 执行
+```
+
+## 深入阅读
+
+| 文档 | 内容 |
 |---|---|
-| 事件钩子 / 配置覆写 / fetch 拦截 / 服务补丁 | 面板 reload 即时生效（无需重启） |
-| client 槽位 / client 脚本 | 刷新页面 |
-| 技能正文（`skill/` 目录） | 立刻生效（正文按需读盘） |
+| [docs/primitives.md](docs/primitives.md) | 四个原语完整语义、示例、水位线 |
+| [docs/pitfalls.md](docs/pitfalls.md) | 11 条硬约束，每条都是真故障换来的 |
+| [docs/panel.md](docs/panel.md) | 管理面板、配置覆写账本、HTTP 接口 |
 
-## 能力边界
-
-脚本是「修改者」不是「插件」：能钩既有事件、覆既有配置、打既有服务的补丁、填既有槽位、拦既有 fetch；**不能**造新接入点（provide 新服务 / 注册新工具 / 新路由）、不能引入新依赖（client 侧只能 require 页面已打包的模块）。需要这些时，请把脚本「毕业」成独立插件。
+装好插件后，会话技能目录里还会多出一个同名技能 `dsh-kube-script`——AI 不需要你另外教怎么用，它会自己读到。技能正文在 [skill/SKILL.md](skill/SKILL.md)。
 
 ## 开发
 
-```bash
-node --test                    # 跑全部测试
-# 或单独跑（某些沙箱环境 node --test 的子进程会 EPERM）：
-node test/host.test.mjs        # host：扫描 / 加载 / 故障隔离 / 服务补丁
-node test/ledger.test.mjs      # 配置覆写账本：写入 / 摘除 / 幂等
-node test/fetch-wrap.test.mjs  # fetch 拦截：匹配 / 洋葱 / 卸载还原 + 空闲看门狗
-node test/client-slots.test.mjs # client 槽位挂载：普通 register / 声明等待 / 互不牵连
-node test/skill.test.mjs       # 随包技能 provider：候选元信息 / 正文 / 服务缺席
+```sh
+npm test
 ```
 
-## 已知坑与硬约束
+某些沙箱里 `node --test` 的子进程会 `EPERM`，那就逐个跑：
 
-这些是用真实故障换来的，改插件或写脚本前先读一遍。前两条已有工程护栏兜底，剩下的靠纪律。
-
-### 1. 绝不能往 cordis.patch.yml 写裸 `---`（已有硬护栏）
-
-**症状**：DSH Desktop 起不来，报 `YAMLException: end of the stream or a document separator is expected`。
-
-**原因**：YAML 里 `---` 是文档分隔符。托管区块的标记行如果写成裸 `--- dsh-kube-script managed BEGIN ---`，会把整个 patch.yml 劈成三个文档，解析直接失败。这个坑的真实来历只是「当初觉得 `--- xxx ---` 看起来像条醒目分隔线」—— 它没有任何功能必要性。
-
-**正确写法**：标记行必须是注释，以 `#` 开头：
-
-```yaml
-# --- dsh-kube-script managed BEGIN ---
-# script: my-script
-- id: some-plugin
-  config:
-    key: value
-# --- dsh-kube-script managed END ---
+```sh
+node test/host.test.mjs
+node test/client-slots.test.mjs
 ```
-
-**护栏**：写入统一走 `markerLine()`（自动加 `# `），定位走 `findMarkerLine()`（裸行和注释行都认，所以历史遗留的坏文件下次写入会自动痊愈）。此外 `writeScriptOverrides()` 在写盘前会用 `findBareYamlSeparator()` 扫全文，**命中裸分隔符就抛错、一个字节都不写**。所以本插件不可能再写出一个会让 DSH 起不来的 patch.yml。
-
-### 2. manifest.json 不能带 BOM
-
-**症状**：包状态 `invalid`，日志 `manifest.json 解析失败: Unexpected token`，但文件肉眼看完全正常。
-
-**原因**：用 `Set-Content`（PowerShell 默认）写文件会加 UTF-8 BOM（`ef bb bf`），`JSON.parse` 认不了首字节。
-
-**正确做法**：写 manifest.json 用无 BOM 的 UTF-8；PowerShell 手工写用 `-Encoding utf8NoBOM`。
-
-### 3. 脚本必须用 ESM 导出 activate
-
-服务端脚本只认 `export function activate(api)`。写成 CJS 的 `require(...)` / `module.exports` 会在加载时被拦下并隔离（面板里会标出命中的记号）。**这行代码语法完全合法**，`node --check` 查不出来，只有真跑到那一步才炸 —— 所以现在扫描阶段就预检，不用等它被隔离以后再猜。
-
-### 4. 改脚本 reload 即可，新增/删除脚本包也是
-
-ESM 按 URL 缓存，reload 会击穿缓存所以**改内容即时生效**；新增/删除脚本包同样只需 reload —— `loadAll` 每次都重扫脚本目录，**不需要重启 DSH**。
-
-真正需要重启的是**改了脚本的 `name`（文件名）**：同一份代码换了文件名，宿主里会残留下旧 entry 的事件绑定。
-
-### 5. client 脚本不能 import/export
-
-client 平面由 `new Function` 执行，只能用 `require()` 取页面已打包的模块（`react`、`@deepseek-ai/dsh-client-ui-primitives` 等）。写了 `import` 会在落盘校验阶段就被拒。
-
-### 6. 脚本之间禁止互相 import
-
-脚本是叶子不是构建块 —— 共享代码请写在同一个脚本里，或「毕业」成独立插件。
-
-### 7. 事件钩子别自造决策对象
-
-不拥有决策就 `return undefined`（透传）；要改就先 `await next()` 拿宿主内建决策再 spread 它。直接返回自造对象会顶掉宿主的 `kind`/`messages` 等字段。
-
-### 8. 绝不要手工 `ctx.emit` 别人的水面事件（会崩 DSH）
-
-**症状**：DSH 整个挂掉，Host 子进程 `exitCode: 1`，日志末尾 `dsh-plugin-desktop: fatal load failure: TypeError: next is not a function`。
-
-**原因**：水面（waterfall）事件的监听器签名是 `(payload, next)`，别人实现的监听器会**无条件调用 `next()`**。脚本里图省事写 `await ctx.emit('agent/request', { agent })` 只传了 payload、没传 `next`，任何第三方 listener 一执行就抛 `TypeError`，冒泡成 host 的 fatal load failure，Host 进程被直接 kill。
-
-**正确做法**：不要自己 emit 事件。要观察就用 `api.on(事件, () => { ...; return undefined })`（插件的 bridge 会负责造 `next`）；要自测就别走事件，直接调用自己的内部函数。
-
-### 9. 宿主 webServer 的 POST body 读不可靠，状态走 query 兜底
-
-**症状**：`POST` 带 JSON body 恒被拒（如 `{"success":false,"error":"enabled must be boolean"}`），但把同样的值放进 URL query 就成功。
-
-**原因**：宿主 webServer 的 `req` 在这条链路上拿不到可靠的 body（实测连宿主自己的面板路由用 `curl -d` 都会 `JSON body 解析失败`），非脚本自身 bug。
-
-**正确做法**：状态类接口同时支持 query 与 body 两个通道，且**关键参数（如 `workspaceId`）走 query**，body 只作为可选补充。写 `readJsonBody` 时用 `chunks.push(chunk)` + `Buffer.concat(chunks).toString('utf8')`，逐块字符串拼接不可靠。
-
-### 10. 槽位注册：先普通 register，撞「未声明」再退回 slots.inject
-
-**症状**：侧边栏「脚本」图标时而出现、时而消失，插件日志里没有任何错误。
-
-**原因**：cordis 的 `ctx.inject(inject, cb)` **不是槽位等待器**，它起一个以服务为门闩的子 fiber；`cb` 里抛错会把整个 fiber 回滚，连 `cb` 里早先建好的 effect 一起拆掉。旧写法把侧边栏与主面板两处注册塞在同一个回调里，于是「`main` 槽位未声明」这一个异常顺手把已经挂好的侧边栏图标也撤了。
-
-**正确做法**：每个界面点自己兜住自己（`mountSlot()`）—— 先普通 `ctx.slots.register()`，撞上 `slot "x" is not declared` 才退回 `ctx.slots.inject(x, ...)` 等声明落地。挂不上只缺一个界面，不影响其余界面和 client 脚本。`test/client-slots.test.mjs` 是这个行为的回归测试。
 
 ## License
 
