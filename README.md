@@ -121,7 +121,11 @@ export function activate(api) {
 
 ## 应用内怎么用（给 AI / 自动化）
 
-本插件只提供面板，不注册任何工具。要让 AI 会话会用它，装配套技能（见 `skill/` 目录），或直接读接口：
+本插件不注册任何工具，但**随包带一个同名技能** `dsh-kube-script`：装好插件，会话的技能目录里就有它，AI 不需要你另外教。
+
+技能正文在 `skill/SKILL.md`（插件通过 `ctx.skills.registerProvider` 挂上去，和磁盘上的 skills 目录多来源合并），参考文件在 `skill/references/`。改了这些文件不用重启，技能正文是按需读盘的。
+
+不想走技能、直接读接口：
 
 - `GET /dsh-kube-script/panel` —— 返回 `{ ok, root, profile, debug, state, clientScripts, ledger }`，`state.packages` 里是全部脚本包与状态。
 - `POST /dsh-kube-script/panel` —— `{ action: 'reload' }` 热重载全部脚本包；`{ action: 'setEnabled', name, enabled }` 启停单个包（写回它的 `manifest.json`）；`{ action: 'setDebug', value }` 切调试日志。
@@ -232,6 +236,7 @@ client 平面在左侧边栏注册「脚本」入口（排在「插件」按钮�
 |---|---|
 | 事件钩子 / 配置覆写 / fetch 拦截 / 服务补丁 | 面板 reload 即时生效（无需重启） |
 | client 槽位 / client 脚本 | 刷新页面 |
+| 技能正文（`skill/` 目录） | 立刻生效（正文按需读盘） |
 
 ## 能力边界
 
@@ -246,6 +251,7 @@ node test/host.test.mjs        # host：扫描 / 加载 / 故障隔离 / 服务�
 node test/ledger.test.mjs      # 配置覆写账本：写入 / 摘除 / 幂等
 node test/fetch-wrap.test.mjs  # fetch 拦截：匹配 / 洋葱 / 卸载还原 + 空闲看门狗
 node test/client-slots.test.mjs # client 槽位挂载：普通 register / 声明等待 / 互不牵连
+node test/skill.test.mjs       # 随包技能 provider：候选元信息 / 正文 / 服务缺席
 ```
 
 ## 已知坑与硬约束

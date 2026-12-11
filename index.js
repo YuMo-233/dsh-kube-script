@@ -8,7 +8,8 @@
  *
  * 命名血缘：灵感来自 Minecraft 的 KubeJS（用独立脚本定制别人的模组、不改模组源码），
  * 但与本插件无关——这里定制的是 DSH 插件。插件只提供「脚本包」这一层，
- * 不提供任何工具、不提供 agent 预设；AI 需要知道怎么用它时，看同名技能。
+ * 不注册任何工具、不声明 agent 预设；AI 需要知道怎么用它时，读随包分发的
+ * 同名技能（lib/skill.js 把它作为 skill provider 挂上 ctx.skills）。
  */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -16,6 +17,7 @@ import { createHost } from './host.js';
 import { createPluginResolver } from './lib/resolve.js';
 import { scriptsRoot, dshHome } from './lib/shared.js';
 import { readLedger } from './lib/patch-ledger.js';
+import { registerSkill } from './lib/skill.js';
 
 const PLUGIN_NAME = 'dsh-kube-script';
 const PANEL_ROUTE = '/dsh-kube-script/panel';
@@ -51,6 +53,12 @@ export function apply(ctx, config) {
 	// 未提供属性——cordis 的 ctx Proxy 会直接抛 `cannot get property "x" without inject`，
 	// `??` / `?.` 都挡不住，apply 会当场失败。
 	const logger = ctx.logger;
+
+	// ---- 随包技能 ----
+	// 技能是「AI 怎么用这个插件」的说明书。它能随插件分发（官方 dsh-badge 就是
+	// 这么做的），不需要用户另外去 skills 目录里放一份。挂在 ctx.skills 上后，
+	// 会话技能目录里就会出现 dsh-kube-script。
+	registerSkill(ctx, logger);
 	// 配置：行 config.debug（patch.yml 的 config 段），缺省 false
 	let debug = Boolean(config?.debug ?? false);
 
