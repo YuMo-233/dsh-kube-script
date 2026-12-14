@@ -13,6 +13,7 @@ import assert from 'node:assert';
 import { existsSync, rmSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { EventEmitter } from 'node:events';
 
 // 插件用 DSH_HOME 定位脚本目录，先指到临时目录，别碰真实的 ~/.dsh
 const home = mkdtempSync(join(tmpdir(), 'dsh-kube-script-apply-'));
@@ -71,6 +72,8 @@ apply(ctx, {});
 assert.strictEqual(routes.length, 1, 'apply 应注册一个 HTTP 路由');
 assert.strictEqual(routes[0].kind, 'exact');
 assert.strictEqual(routes[0].path, '/dsh-kube-script/panel');
+assert.strictEqual(routes[0].auth, 'anonymous',
+	'面板路由必须显式声明匿名：DSH 0.2.2-rc.2 起路由默认 auth: required，漏写会整条 401');
 assert.strictEqual(typeof routes[0].handler, 'function');
 
 // ---- 随包技能 ----
@@ -84,20 +87,62 @@ await new Promise((r) => setTimeout(r, 200));
 assert(existsSync(join(home, 'dsh-kube-script', 'server_scripts')), '应创建 server_scripts');
 assert(existsSync(join(home, 'dsh-kube-script', 'client_scripts')), '应创建 client_scripts');
 
+/** 调一次面板 handler；body 会像宿主那样推进 req，模拟 0.2.2-rc.2 之后“handler 自己读流”的派发。 */
+async function callPanel({ method, body }) {
+	return new Promise((resolve, reject) => {
+		const req = new EventEmitter();
+		req.method = method;
+		const res = {
+			status: 0,
+			payload: null,
+			writeHead(status) { this.status = status; },
+			end(text) {
+				try { resolve({ status: this.status, body: JSON.parse(text) }); }
+				catch (error) { reject(error); }
+			}
+		};
+		routes[0].handler(req, res).catch(reject);
+		if (body !== undefined) queueMicrotask(() => {
+			req.emit('data', Buffer.from(body, 'utf8'));
+			req.emit('end');
+		});
+	});
+}
+
 // ---- 面板 GET 能出 JSON，且带上脚本包状态 ----
-const body = await new Promise((resolve, reject) => {
-	const res = {
-		status: 0,
-		payload: null,
-		writeHead(status) { this.status = status; },
-		end(text) { try { resolve({ status: this.status, body: JSON.parse(text) }); } catch (e) { reject(e); } }
-	};
-	routes[0].handler({ method: 'GET' }, res).catch(reject);
-});
+const body = await callPanel({ method: 'GET' });
 assert.strictEqual(body.status, 200);
 assert.strictEqual(body.body.ok, true);
 assert.strictEqual(typeof body.body.root, 'string');
 assert(Array.isArray(body.body.state.packages), '面板数据应包含脚本包列表');
 
+// ---- POST 读得到 JSON body：DSH 0.2.2-rc.2 起宿主不再预读请求体，这条是回归点 ----
+{
+	const res = await callPanel({ method: 'POST', body: JSON.stringify({ action: 'setDebug', value: true }) });
+	assert.strictEqual(res.status, 200, `setDebug 应成功，实际返回 ${res.status}: ${JSON.stringify(res.body)}`);
+	assert.strictEqual(res.body.ok, true);
+	assert.strictEqual(res.body.debug, true);
+}
+
+// ---- 未知 action 回 400，不吹异常 ----
+{
+	const res = await callPanel({ method: 'POST', body: JSON.stringify({ action: 'nope' }) });
+	assert.strictEqual(res.status, 400);
+	assert.strictEqual(res.body.ok, false);
+}
+
+// ---- 不支持的 method 回 405 ----
+{
+	const res = await callPanel({ method: 'PUT' });
+	assert.strictEqual(res.status, 405);
+	assert.strictEqual(res.body.ok, false);
+}
+
+// ---- body 不是 JSON：handler 自己兕住，回 500 而不是漏给宿主弃发 ----
+{
+	const res = await callPanel({ method: 'POST', body: '{not json' });
+	assert.strictEqual(res.status, 500, `坏 body 应被兕住，实际 ${res.status}`);
+	assert.strictEqual(res.body.ok, false);
+}
 rmSync(home, { recursive: true, force: true });
 console.log('index apply tests OK');

@@ -31,10 +31,10 @@ npx @deepseek-ai/dsh plugin --profile web add github:YuMo-233/dsh-kube-script
 改走 tarball，pnpm 直接下载解压，不需要 git 二进制：
 
 ```sh
-npx @deepseek-ai/dsh plugin --profile web add https://github.com/YuMo-233/dsh-kube-script/archive/refs/tags/v0.2.0.tar.gz
+npx @deepseek-ai/dsh plugin --profile web add https://github.com/YuMo-233/dsh-kube-script/archive/refs/tags/v0.2.1.tar.gz
 ```
 
-注意这条把版本钉死在 URL 里。升级时把 `v0.2.0` 换成新 tag 重新装一次。
+注意这条把版本钉死在 URL 里。升级时把 `v0.2.1` 换成新 tag 重新装一次。
 
 </details>
 
@@ -152,6 +152,16 @@ client 平面另有 `api.slot(...)` 往界面槽位挂组件。
 | [docs/panel.md](docs/panel.md) | 管理面板、配置覆写账本、HTTP 接口 |
 
 装好插件后，会话技能目录里还会多出一个同名技能 `dsh-kube-script`——AI 不需要你另外教怎么用，它会自己读到。技能正文在 [skill/SKILL.md](skill/SKILL.md)。
+
+## DSH 版本兼容
+
+`package.json` 里声明 `engines.dsh: >=0.2.2-rc.2`，并在 **0.3.0-rc.2** 上实测通过。从 0.2.2-rc.2 起生效的三条宿主变化，插件都处理了：
+
+- **插件路由默认要鉴权**：宿主把 `WebRoute.auth` 的默认值从“公开”改成了 `'required'`。面板路由显式写了 `auth: 'anonymous'`，所以本机 `curl` 直连照旧可用；漏写就是 `401 unauthorized`。
+- **宿主不再预读请求体**：派发链路里不再有中间件抢在 handler 前面消费 body，handler 自己读流即可（`readJsonBody` 的写法没变）。
+- **client 包的注册 id 必须是裸包名**：`__ModuleLoader__.load({ id })` 的 id 要写裸包名（`dsh-kube-script`）。写成 `dsh-kube-script/client` 会注册进另一个宿主查不到的名称，随后报 `loaded without registering "dsh-kube-script"`，侧边栏脚本页彻底不显示。该条为 0.3.0 上确认（`<包名>/client` 是 require 的 specifier，不是注册 id）。
+
+插件运行期不 import 任何宿主公共包（唯一一处是 `lib/skill.js` 的 JSDoc 类型注解），所以 `dependencies` 保持为空——宿主提供的 cordis 不该被 pnpm 再装一份覆盖掉。
 
 ## 开发
 

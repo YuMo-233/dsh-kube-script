@@ -1,6 +1,6 @@
 {
   "name": "dsh-kube-script",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "给 DSH 插件打补丁：用独立脚本包改别人的插件行为，不用 fork、不改源码",
   "license": "MIT",
@@ -41,7 +41,8 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.5.0",
+    "dsh": ">=0.2.2-rc.2"
   },
   "scripts": {
     "test": "node --test",

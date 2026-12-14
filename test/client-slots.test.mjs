@@ -54,9 +54,12 @@ async function loadBundle({ declared, throwOn = [] }) {
 		}
 	});
 	let bundle = null;
+	// 记录注册 id：它必须是裸包名，不能带 '/client' 后缀（见下面第 0 条断言）
+	let registeredId = null;
 	globalThis.window = {
 		__ModuleLoader__: {
-			load({ factory }) {
+			load({ id, factory }) {
+				registeredId = id;
 				bundle = factory(fakeRequire);
 			}
 		}
@@ -69,7 +72,17 @@ async function loadBundle({ declared, throwOn = [] }) {
 	assert(bundle !== null, 'bundle 应通过 __ModuleLoader__.load 注册');
 	bundle.apply(makeCtx());
 	await new Promise((r) => setTimeout(r, 0)); // 让 runClientScripts 的微任务落定
-	return { calls, bundle };
+	return { calls, bundle, registeredId };
+}
+
+// ---- 0. 注册 id 必须是裸包名 ----
+// 真实故障：写成 'dsh-kube-script/client' 时，宿主 register() 把它原样存进工厂表，
+// 而 arriveScript() 用 boot 图行 id（裸包名）去查，查不到就报
+// `loaded without registering "dsh-kube-script"`，侧边栏「脚本」页彻底不显示。
+{
+	const { registeredId } = await loadBundle({ declared: ['sidebar.panellist', 'main'] });
+	assert.strictEqual(registeredId, 'dsh-kube-script', '注册 id 必须是裸包名');
+	assert(!String(registeredId).endsWith('/client'), "注册 id 不得带 '/client' 后缀（'/client' 只是 require 的 specifier）");
 }
 
 // ---- 1. 两个槽位都在：普通 register，不需要等声明 ----

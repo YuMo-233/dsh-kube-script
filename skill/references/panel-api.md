@@ -1,6 +1,6 @@
 # HTTP 面板接口
 
-本插件**不注册任何工具**。要用 HTTP 驱动它，路由只绑 `127.0.0.1`，无需鉴权。
+本插件**不注册任何工具**。要用 HTTP 驱动它，路由只绑 `127.0.0.1`，并显式注册为**匿名路由**（DSH 0.2.2-rc.2 起插件路由默认要鉴权，漏了这个声明会被挡成 `401 unauthorized`）。
 
 ## 端口
 
@@ -81,6 +81,8 @@ curl -s -X POST "http://127.0.0.1:$PORT/dsh-kube-script/panel" \
 ```
 
 Windows PowerShell 的 `curl` 是 `Invoke-WebRequest` 的别名，引号转义很麻烦，用 `curl.exe` 显式调用真 curl。
+
+`401 unauthorized` 说明插件还是 0.2.0 及更早：它没有声明匿名路由，在 DSH ≥ 0.2.2-rc.2 上被宿主的新默认策略拦了。升级到 0.2.1 即可。
 
 ## 排查用的一行命令
 

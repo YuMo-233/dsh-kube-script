@@ -76,13 +76,13 @@ client 平面由 `new Function` 执行，不是模块。只能用 `require()` �
 
 **正确做法**：每个界面点自己兜住自己（`mountSlot()`）——先普通 `ctx.slots.register()`，撞上 `slot "x" is not declared` 才退回 `ctx.slots.inject(x, ...)` 等声明落地。挂不上只缺一个界面，不影响其余界面和 client 脚本。`test/client-slots.test.mjs` 是这个行为的回归测试。
 
-## 9. 宿主 webServer 的 POST body 读不可靠，状态走 query 兜底
+## 9. 面板 POST 直接读请求体：DSH 0.2.2-rc.2 起不再预读
 
-**症状**：`POST` 带 JSON body 恒被拒（如 `{"success":false,"error":"enabled must be boolean"}`），但把同样的值放进 URL query 就成功。
+**症状**：旧文档曾记录「`POST` 带 JSON body 恒被拒（如 `{"success":false,"error":"enabled must be boolean"}`），同样的值放进 URL query 才成功」。那是 **DSH 0.2.2-rc.2 之前**宿主派发链路抢在 handler 前面消费掉 body 造成的。
 
-**原因**：宿主 webServer 的 `req` 在这条链路上拿不到可靠的 body（实测连宿主自己的面板路由用 `curl -d` 都会 `JSON body 解析失败`），非脚本自身 bug。
+**现状（已核实）**：0.2.2-rc.2 起派发链路不再预读请求体——`webserver` 的 `handle()` 鉴权通过后直接 `responder.handler(req, res, peer)`，`gzip` 中间件只作用于响应，`webserver/request` 瀑布链上的处理器（二维码登录、连接状态监听）都不消费请求体。handler 自己 `req.on('data'/'end')` 读流即可，`test/index-apply.test.mjs` 的 POST 用例是这条的回归点。
 
-**正确做法**：状态类接口同时支持 query 与 body 两个通道，且**关键参数（如 `workspaceId`）走 query**，body 只作为可选补充。写 `readJsonBody` 时用 `chunks.push(chunk)` + `Buffer.concat(chunks).toString('utf8')`，逐块字符串拼接不可靠。
+**正确做法**：面板 POST 只走一个通道——`readJsonBody(req)` 把块 `push` 进数组后 `Buffer.concat(chunks).toString('utf8')`（逐块字符串拼接不可靠）。不要在代码里再造 query 兜底通道，本插件从来没实现过，凭空加一个只是多一条要维护的路径。
 
 ## 10. 改内容、新增或删除脚本包：reload 即可
 
@@ -92,3 +92,18 @@ ESM 按 URL 缓存，reload 会击穿缓存所以**改内容即时生效**；新
 
 - **改了脚本的文件名**：同一份代码换了文件名，宿主里会残留下旧 entry 的事件绑定，必须重启 DSH。
 - **client 槽位、client 脚本**：reload 不会重跑，**必须刷新页面**。
+- **插件自身的源码（`node_modules` 里的包目录）**：HMR 默认忽略 `**/node_modules`（`dsh-hmr` 的 `Config.ignored`），改 `index.js` 这类文件**不会被热重载，必须重启 DSH**。reload 只管脚本包（`server_scripts` / `client_scripts` 目录），那是插件自己扫描加载的，与宿主对插件本体的 HMR 是两回事。
+
+## 12. client 包的注册 id 必须是**裸包名**
+
+**症状**：插件 client 侧完全不显示——侧边栏「脚本」入口没有，面板页面也不出现，控制台（或客户端日志）里报：
+
+```
+client-modules: could not load "dsh-kube-script": plugins/??dsh-kube-script/client.js&rev=...: loaded without registering "dsh-kube-script" via __ModuleLoader__.load
+```
+
+**根因（已核实源码）**：`dsh-client-modules` 的 `register()` 把 `registration.id` **原样**当键存进工厂表（`system.ts` 的 `const ownerId = registration.id` → `this.factories.set(id, ...)`），不做 `/client` 后缀归一；而脚本加载完成后 `arriveScript()` 用的是 **boot 图行 id**（就是裸包名 `dsh-kube-script`）去查 `this.factories.has(id)`。
+两边对不上 → 判定「未注册」→ 脚本页不显示。官方所有包的 client 入口注册的都是裸包名；`<包名>/client` 只是 **require 时的 specifier**，不是注册 id。
+
+**正确做法**：`window.__ModuleLoader__.load({ id: '<包名>', ... })` 的 id 写裸包名，不要带 `/client`。`test/client-slots.test.mjs` 的第 0 条断言（注册 id 等于裸包名、且不得以 `/client` 结尾）是这条的回归点。
+

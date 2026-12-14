@@ -100,6 +100,11 @@ export function apply(ctx, config) {
 		child.effect(() => child.webServer.register({
 			kind: 'exact',
 			path: PANEL_ROUTE,
+			// DSH 0.2.2-rc.2 起 webServer 路由默认 auth: 'required'（无凭据一律 401）。
+			// 面板契约是「本机 curl / AI 直连、不带 cookie」，所以显式声明匿名；
+			// 调用来源仍由宿主的 Host/Origin 栅栏把关，监听地址本身也只有本机接口。
+			// 漏写这一行，面板在 DSH ≥ 0.2.2-rc.2 上就整体 401、彻底失效。
+			auth: 'anonymous',
 			handler: async (req, res) => {
 				try {
 					if (req.method === 'GET') {

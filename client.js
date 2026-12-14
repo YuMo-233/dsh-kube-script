@@ -8,7 +8,11 @@
  * 交互控件直接用 @deepseek-ai/dsh-client-ui-primitives（Switch / Button / Checkbox / Tag），与原生一致。
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-kube-script/client',
+  // 注册 id 必须是**裸包名** dsh-kube-script：宿主 register() 用 registration.id 原样当键存进工厂表，
+  // arriveScript() 却用 boot 图行 id（裸包名）去查这张表。写成 '<包名>/client' 会注册进另一个 key，
+  // 宿主查不到就报 `loaded without registering "dsh-kube-script"`，侧边栏脚本页彻底不显示。
+  // 注意：`<包名>/client` 是 require 时的 specifier，不是注册 id——官方所有包注册的都是裸包名。
+  id: 'dsh-kube-script',
   factory(require) {
     const react = require('react')
     const primitives = require('@deepseek-ai/dsh-client-ui-primitives')
